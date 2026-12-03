@@ -7,7 +7,6 @@ CACHE_FILE = "cache.csv"
 eviction_log = []
 powder = -1
 
-
 """  
 I = 0b00 | Control = 1 (this means we are writing) | 00 = write req
 S = 0b01 | Control = 0 (this means we are reading) | 01 = Upgrade
@@ -15,9 +14,11 @@ E = 0b10                                           | 10  = PutM
 M = 0b11                                           | 11 = read req
 
 """
+STATE_MAP = {"I": 0b00, "S": 0b01, "E": 0b10, "M": 0b11}  # only used to read old csv files
+
+
 def load_ram_csv():
     ram = {}
-
     with open(File_Name, mode="r") as file:
         reader = csv.DictReader(file)
 
@@ -27,7 +28,6 @@ def load_ram_csv():
             ram[addr] = val
 
     return ram
-
 
 def save_ram_csv(ram):
     with open(File_Name, mode="w", newline="") as file:
@@ -39,12 +39,7 @@ def save_ram_csv(ram):
             val_str = f"0x{val:08X}"
 
             writer.writerow([addr_str, val_str])
-
-
 Ram = load_ram_csv()
-
-
-
 def load_cache_csv(cache):
     global powder
 
@@ -72,7 +67,8 @@ def load_cache_csv(cache):
             else:
                 block.data = 0
 
-            block.state = row["State"]
+            s = row["State"]
+            block.state = STATE_MAP[s] if s in STATE_MAP else int(s)
             block.order = int(row["Order"])
             if (block.order > powder) :
                 powder = block.order
@@ -82,7 +78,6 @@ def load_cache_csv(cache):
 
 
     return cache.cache_dict
-
 
 def save_cache_csv(cache_dict):
 
@@ -122,16 +117,14 @@ def save_cache_csv(cache_dict):
         for event_row in reversed(eviction_log):
             writer.writerow(event_row)
 
-
-
 def log_cache_event(address, data, state):
 
     event = None
 
-    if state == "M":
+    if state == 0b11:
         event = "Write Back"
 
-    elif state == "E":
+    elif state == 0b10:
         event = "Silent Eviction"
 
     if event:
@@ -144,27 +137,102 @@ def log_cache_event(address, data, state):
 
 class Hub: 
 
-    def __init__(self,cache):
+    def __init__(self):
         self.request_buffer =None 
         self.return_block = None
-        self.cache = cache
-    def recieve_request(self,control,address,data):
+        self.caches = []          # index in this list == cache_id (register in order 0, 1, ...)
+        self.busy = 0             # HUB BUSY: 1 as soon as the hub holds a request
+        self.priority = 0         # PRIORITY BIT: id of the cache that wins the next collision
+        self.control = None
+        self.address = None
+        self.data = None
+        self.requester_id = None
+
+    def register(self,cache):
+        self.caches.append(cache)
+        cache.hub = self 
+
+    def recieve_request(self,control,address,data,requester):
         self.control = control 
         self.address = address
         self.data = data
+        self.requester_id = requester   # cache_id of whoever sent the request
+        self.busy = 1                   # hub has a request -> HUB BUSY on
+
+    def arbitrate(self, requesting_ids):
+        # only called with the caches that raised a request in the SAME step
+        if len(requesting_ids) == 0:
+            return None
+        if len(requesting_ids) == 1:
+            return requesting_ids[0]   # no collision: first come first serve, priority bit untouched
+
+        # real collision (2+ requests at the same moment)
+        winner = self.priority
+        self.priority = 1 - winner   # loser gets priority next time
+        print(f"request collision, cache {winner} wins, priority bit now points to cache {self.priority}")
+        return winner
+
+    def snoop_others(self, requester, control):
+        # hub makes HT = 1 first, then checks GC, then snoops
+        result = (0b00, 0) # [1]here is the data from the hub
+        for c in self.caches:
+            if c is requester:
+                continue
+            c.ht = 1
+            if c.gc == 1:
+                # golden case in flight, hub waits, HT stays 1
+                print(f"cache {c.cache_id} is in a golden case, hub waits (HT stays 1)")
+                return None
+            resp = c.snoop_by_hub(control, self.address)
+            # the hub will wait from the snooped cache then only will change ht = 0
+            c.ht = 0   # snoop and state change finished
+            if resp[0] != 0b00:
+                result = resp
+        return result
 
     def process_request(self):
+        # returns 1 when the request is finished, 0 when the hub is still waiting
+        # find the cache whose id matches, not whatever sits at that list position
+        requester = next(c for c in self.caches if c.cache_id == self.requester_id)
+        #requester is our cache
+
         if (self.control == 0b10):
             print("this is a PutM request")
             Ram[self.address] =  self.data
             print(" the data has been installed in the Ram")
-            return 1
+
+        elif(self.control == 0b00 or self.control == 0b01):
+            if self.control == 0b00:
+                print("this is a write request")
+            else:
+                print("this is an upgrade request")
+            snoop = self.snoop_others(requester, 0b1)
+            if snoop is None:
+                return 0
+            # a line is one 32-bit word and the core overwrites all of it,
+            # so even if the other cache was in M its data is not needed
+            requester.reply_htc(0b11, self.data)
+
         elif(self.control == 0b11):
-            print("this is a write request")
-            self.return_block =  self.cache.snoop_by_hub(0b1,self.address)
+            print("this is a read request")
+            snoop = self.snoop_others(requester, 0b0)
+            if snoop is None:
+                return 0
+            self.cache_response, self.response_data = snoop
+            if (self.cache_response == 0b00):
+                print("nobody has it, interacting with the ram")
+                requester.reply_htc(0b10, Ram.get(self.address, 0))   # E
+            else :
+                if self.cache_response == 0b10:
+                    print("other cache was in M, installing its data in the ram")
+                    Ram[self.address] = self.response_data
+                requester.reply_htc(0b01, self.response_data)          # S
 
+        self.busy = 0
+        return 1
 
-    
+                
+ 
 
 class Cache_Block:
 
@@ -196,7 +264,7 @@ class Core :
         if(self.permission):
              
             self.request = random.randint(0, 0b1111111)
-            #1 bits of what to do 
+            #1 bits of what to do (1 = write, 0 = read)
             #6 bits of the address
             return self.request
 
@@ -216,7 +284,10 @@ class Core :
         request_control = self.request >> 6
         print(f"{request_control:01b} these are the control bits")
 
-        if  not(request_control):
+        self.return_read_data = None          # clear the previous reply
+        self.return_write_validation = None
+
+        if  request_control:
             self.flag = 0 # expect write validation
             print(f"this is the Write Request and the data to be written is \n hex {self.write_data:08x}")
         else:
@@ -233,8 +304,7 @@ class Core :
             if self.return_write_validation is None:
                 print("Core is waiting for write validation")
 
-            else : 
-                self.return_write_validation == 1:
+            elif self.return_write_validation == 1:
                 print("Core: Write transaction completed successfully")
                 self.permission = 1 
 
@@ -255,49 +325,53 @@ class Core :
 
 class Cache:
 
-    def __init__(self, cache_id,hub):
+    def __init__(self, cache_id):
         self.cache_id = cache_id
-        self.hub = hub 
+        self.hub = None
+        self.core = None
+        self.request = None
+        self.write_data = None
+        self.slot = None
        
 
         self.flag = 0b0 # 1 bit #1 means cache is expecting a reply , 0 means cache is expecting a snoop
         self.state = 0b0 # 8 bits
     
         self.ht = 0b0 #1 means hub is waiting
-        self.gc = 0b0 
+        self.gc = 0b0 #golden case
 
         self.cache_dict = {
             i: Cache_Block() for i in range(4)
         } # 4 cache blocks being instansiated
 
-    def recieve_request(self,request,write_data):
+    def recieve_request(self,request,write_data): #CCR (ReqFromCore)
         time.sleep(3)
         print(" the cache has recieved the request")
         self.request = request 
         self.write_data = write_data
 
-    def find_cache_slot(self, addr):  
+    def find_cache_slot(self, addr):#finding for a hit
         for slot, block in self.cache_dict.items():
-            if block.address == addr and block.state != "I":
+            if block.address == addr and block.state != 0b00:
                 return slot
         return None
 
     def get_slot_for_miss(self): #this is for finding the empty block (from the 4 blocks) so we can process a miss request
         for slot, block in self.cache_dict.items():
-            if block.state == "I" or block.address is None: 
+            if block.state == 0b00 or block.address is None: 
                 return slot # block found 
 
         return self.min() # block not found , evict something
 
-    def Write_Cache(self, slot, Write_Data):
+    def Write_Cache(self, slot, Write_Data): #write hit (E or M)
         
         self.cache_dict[slot].data = Write_Data
-        self.cache_dict[slot].state = "M"
+        self.cache_dict[slot].state = 0b11
         print("This is a write cache hit")
         return 1  #write validation sent to the core
         
 
-    def Read_Cache(self, slot):
+    def Read_Cache(self, slot): #read hit
         
         Read_Data = self.cache_dict[slot].data
         print("This is a read cache hit")
@@ -316,111 +390,117 @@ class Cache:
         Eviction_Address = self.cache_dict[slt].address
         return slt
 
-    def write_back(self,data,address,event): # AXI REQ, this needs a change aswell
-        print(f"we are giving hub the block so it will write back")
-        self.hub.recieve_request(0b10,address,data) # our PutM request
-        self.hub.process_request()
-        print("eviction done")
+    def write_back(self,data,address,event): # AXI REQ
+        if event == 0b11:   # only an M block needs a PutM
+            print(f"we are giving hub the block so it will write back")
+            self.hub.recieve_request(0b10,address,data,self.cache_id) # our PutM request
+            self.hub.process_request()
+            print("eviction done")
+        else:
+            print("this block is clean, silent eviction")
         log_cache_event(address,data,event)
 
     
     def Cache_Write_Miss(self, Address, Write_Data):
     
-    
             Cache = self.cache_dict
     
             print("this is a write cache miss")
     
-            slot = self.get_slot_for_miss()
-            if Cache[slot].address is not None:
-                result = self.write_back(Cache[slot].data, Cache[slot].address, Cache[slot].state)
+            self.slot = self.get_slot_for_miss()
+            if Cache[self.slot].state != 0b00:
+                self.write_back(Cache[self.slot].data, Cache[self.slot].address, Cache[self.slot].state)
+                Cache[self.slot].state = 0b00   # victim is gone
 
             # now that we have space we will give hub our Write request, means we will ask hub to find the block for us 
 
-            self.hub.recieve_request(0b00,Address,Write_Data)
-            self.hub.process_request()
-            """
-            Cache[slot].address = Address
-            Cache[slot].data = Ram[Address]
-            Cache[slot].state = "M"
-    
-            print(
-                "We have Ram's data in cache right now, now we will write to that datA"
-            )
-    
-            Cache[slot].data = Write_Data
-    
-            #print("We are writing the data to RAM as well")
-    
-            Cache[slot].order = powder
-            return 1  
-        # Ram[Address] = Write_Data (we are not evicting now)
-        def Cache_Read_Miss(self,Address):
-            global Read_Data
+            self.hub.recieve_request(0b00,Address,Write_Data,self.cache_id)
+            return self.hub.process_request()
+
+    def Cache_Read_Miss(self, Address):
+
             Cache = self.cache_dict
-            slot = self.get_slot_for_miss()
-            if Cache[slot].address is not None:
-                self.write_back(Cache[slot].data, Cache[slot].address, Cache[slot].state)
-                
-            Read_Data = Ram[Address]
-            print(f"this is a read cache miss")
-            Cache[slot].address = Address
-            Cache[slot].data = Read_Data
-            Cache[slot].state = "E"
-            Cache[slot].order = powder
-            return Read_Data
-    
-            """
 
+            print("this is a read cache miss")
 
+            self.slot = self.get_slot_for_miss()
+            if Cache[self.slot].state != 0b00:
+                self.write_back(Cache[self.slot].data, Cache[self.slot].address, Cache[self.slot].state)
+                Cache[self.slot].state = 0b00   # victim is gone
 
+            self.hub.recieve_request(0b11,Address,None,self.cache_id)
+            return self.hub.process_request()
 
-    
+    def Cache_Upgrade(self, hit_slot, Address, Write_Data): # write hit on an S block
+
+            print("this is a write hit on an S block, we need an upgrade")
+
+            self.slot = hit_slot
+            self.hub.recieve_request(0b01,Address,Write_Data,self.cache_id)
+            return self.hub.process_request()
+
 
     def check_golden_case(self,request):
         Control = self.request >> 6
         Address = self.request & 0b0111111
+        self.gc = 0
         for slot , block in self.cache_dict.items():
+            if(block.address != Address):
+                continue
             if(Control) :
-                if(block.address == Address and (block.state != 0b00 or block.state != 0b01 ))h:
+                # write: golden only if we already own the line (E or M)
+                if(block.state == 0b10 or block.state == 0b11):
                     print("this is a golden case")
                     self.gc = 1
             else :
-                if(block.address == Address and block.state != 0b00) :
+                # read: golden if the line is valid (S, E or M)
+                if(block.state != 0b00) :
                     print("this is a golden case")
                     self.gc = 1
 
-                 
         
+    def snoop_by_hub(self, control, address):
+        # 1. search the cache for a valid copy
+        slot = self.find_cache_slot(address)
 
-        
-    def snoop_by_hub (self,control,address):
-        for slot, block in self.cache_dict.items():
-            if(block.address == address):
-                print("The required block by the hub is in the cache")
-                if(control == 0):
-                    print("MC cache wants to read, make the state shared")
-                    block.state = 0b10
-                    return block.data
-                else:
-                    print("MC cache wants to write, make the state invalid")
-                    block.state = 0b00
-                    return block.data
+        # 2. nothing matched -> miss response
+        if slot is None:
+            print("no block found")
+            return 0b00, 0
+
+        found = self.cache_dict[slot]
+
+        # 3. block found, respond based on request type
+        if control:  # other cache wants to write
+            print("The required block by the hub is in the cache, invalidating it")
+            found.state = 0b00
+            return 0b11, found.data
+
+        # other cache wants to read
+        if found.state == 0b11:
+            print("found a modified block, hub will write it to the memory")
+            found.state = 0b01
+            return 0b10, found.data
+        else:
+            print("found a SE block")
+            found.state = 0b01
+            return 0b01, found.data
 
   
     def process_request(self, core):
+        # returns 1 = finished, 0 = hub is still working on it, -1 = held in the request buffer (HT = 1)
 
         global powder
+
+        self.core = core
 
         # 1. Get request information
         Control = self.request >> 6
         Address = self.request & 0b0111111
 
-        while (self.ht == 1) :
-            print("we are waiting for the hub to finish the snoop")
-
-    
-
+        if (self.ht == 1) :
+            print("the hub is snooping us, request stays in the request buffer")
+            return -1
 
         print(f"Cache is processing address: {Address:06b}") #next optimisation would be to complete the whole request rather than just making gc =1 
         self.check_golden_case(self.request)
@@ -434,24 +514,54 @@ class Cache:
             print("CACHE HIT")
 
             if Control == 0:
-                # Write request
-                core.return_write_validation = self.Write_Cache(
-                    hit_slot, self.write_data
-                    
-                )
-
-            else:
                 # Read request
                 core.return_read_data = self.Read_Cache(hit_slot)
 
-            self.cache_dict[hit_slot].order = powder
+            elif self.cache_dict[hit_slot].state == 0b01:
+                # Write request on an S block, needs the hub
+                return self.Cache_Upgrade(hit_slot, Address, self.write_data)
+
+            else:
+                # Write request on E or M
+                core.return_write_validation = self.Write_Cache(
+                    hit_slot, self.write_data
+                )
+
+            self.gc = 0   # core got its reply
             return 1
 
         # 4. Process cache miss
         else:
-            return 0 
+            if Control == 1:
+                return self.Cache_Write_Miss(Address, self.write_data)
+            else:
+                return self.Cache_Read_Miss(Address)
 
            
+    def reply_htc(self,control,final_data): # reply from hub to the cache
+        # control = the state the hub grants us: 0b11 (M) write, 0b10 (E) or 0b01 (S) read
+        global powder
+
+        block = self.cache_dict[self.slot]
+        address = self.request & 0b0111111
+
+        new_line = (block.state == 0b00 or block.address != address)
+
+        block.address = address
+        block.state = control
+
+        if control == 0b11:
+            block.data = self.write_data
+            self.core.return_write_validation = 1
+        else:
+            block.data = final_data
+            self.core.return_read_data = final_data
+
+        if new_line:   # FIFO order is set only when a line is installed
+            block.order = powder
+            powder = powder + 1
+
+        self.gc = 0   # core got its reply
 
 
 
@@ -464,7 +574,10 @@ class Cache:
 
 c0 = Core(0)
 hub = Hub()
-cache0 = Cache(0,hub)
+cache0 = Cache(0)
+cache1 = Cache(1)
+hub.register(cache0)
+hub.register(cache1)
 load_cache_csv(cache0)
 print(" before execution is is how the cache looks like \n")
 print("")
@@ -475,9 +588,6 @@ for k, v in cache0.cache_dict.items():
         data_str = f"0x{v.data:08X}" if isinstance(v.data, int) else "None"
 
         print(f"Slot {k}: Address={addr_str}, Data={data_str}, State={v.state}, Order={v.order}")
-
-
-
 
 
 # EXECUTION phase
@@ -492,7 +602,7 @@ for i in range(3):
     print("Request:", cache0.request)
 
     if cache0.process_request(c0) != 1 :
-        print("we have a cache miss")
+        print("the request did not finish yet")
 
 
    
@@ -524,377 +634,3 @@ for i in range(3):
 
 save_ram_csv(Ram)
 save_cache_csv(cache0.cache_dict)
-
-
-
-            
-
-
-
-
-
-
-
-
-
-class Cache:
-
-    # Hub transaction opcodes
-    WRITE = 0b00
-    READ = 0b01
-    PUTM = 0b10
-    UPGRADE = 0b11
-
-    # MESI states
-    I = "I"
-    S = "S"
-    E = "E"
-    M = "M"
-
-    def __init__(self, cache_id):
-
-        self.cache_id = cache_id
-
-        # Four cache lines
-        self.cache_dict = {
-            i: Cache_Block() for i in range(4)
-        }
-
-        # Cache-to-Hub transaction flag
-        # Set only after Hub grants the request.
-        self.flag = 0
-
-        # Core request waiting inside the Cache
-        self.pending_core_request = None
-
-        # Request currently being sent to the Hub
-        self.pending_hub_request = None
-
-        # Response received from the Hub
-        self.hub_response = None
-
-        # Response that will be returned to the Core
-        self.core_response = None
-
-        self.hub_response = None
-
-        # FIFO counter
-        self.fifo_counter = 0
-
-    # --------------------------------------------------
-    # 1. RECEIVE REQUEST FROM CORE
-    # --------------------------------------------------
-
-
-    def prepare_hub_response(self, response_type, address, data=None):
-
-        self.hub_response = {
-            "cache_id": self.cache_id,
-            "address": address,
-            "response_type": response_type,
-            "data": data
-        }
-
-        return self.hub_response
-
-
-
-    def receive_core_request(self, control, address, write_data=None):
-
-        if self.pending_core_request is not None:
-            raise RuntimeError("Cache already has a pending Core request.")
-
-        if control not in (0, 1):
-            raise ValueError("Core control must be 0 or 1.")
-
-        if not 0 <= address < 64:
-            raise ValueError("Address must be a 6-bit value.")
-
-        self.pending_core_request = {
-            "control": control,
-            "address": address,
-            "write_data": write_data
-        }
-
-    # --------------------------------------------------
-    # 2. FIND A CACHE LINE
-    # --------------------------------------------------
-
-    def find_cache_slot(self, address):
-
-        for slot, block in self.cache_dict.items():
-
-            if block.address == address and block.state != self.I:
-                return slot
-
-        return None
-
-    # --------------------------------------------------
-    # 3. FIND AN EMPTY SLOT OR FIFO VICTIM
-    # --------------------------------------------------
-
-    def get_slot_for_miss(self):
-
-        # Prefer an invalid/empty slot
-        for slot, block in self.cache_dict.items():
-
-            if block.state == self.I:
-                return slot
-
-        # Otherwise, replace the oldest block
-        return min(
-            self.cache_dict,
-            key=lambda slot: self.cache_dict[slot].order
-        )
-
-    # --------------------------------------------------
-    # 4. DECIDE WHAT THE CORE REQUEST REQUIRES
-    # --------------------------------------------------
-
-    def process_core_request(self):
-
-        if self.pending_core_request is None:
-            return None
-
-        request = self.pending_core_request
-
-        control = request["control"]
-        address = request["address"]
-        write_data = request["write_data"]
-
-        slot = self.find_cache_slot(address)
-
-        # ---------------- READ ----------------
-
-        if control == 0:
-
-            # Read hit
-            if slot is not None:
-
-                block = self.cache_dict[slot]
-
-                self.core_response = {
-                    "type": "READ_COMPLETE",
-                    "data": block.data
-                }
-
-                self.pending_core_request = None
-                return self.core_response
-
-            # Read miss
-            return self.prepare_hub_request(
-                self.READ, address
-            )
-
-        # ---------------- WRITE ----------------
-
-        if control == 1:
-
-            # Write hit
-            if slot is not None:
-
-                block = self.cache_dict[slot]
-
-                # Already have exclusive modified ownership
-                if block.state == self.M:
-
-                    block.data = write_data
-
-                    self.core_response = {
-                        "type": "WRITE_COMPLETE"
-                    }
-
-                    self.pending_core_request = None
-                    return self.core_response
-
-                # Shared copy needs an Upgrade
-                if block.state == self.S:
-
-                    return self.prepare_hub_request(
-                        self.UPGRADE, address
-                    )
-
-                # Exclusive copy can be modified locally.
-                # E -> M is the standard MESI transition.
-                if block.state == self.E:
-
-                    block.state = self.M
-                    block.data = write_data
-
-                    self.core_response = {
-                        "type": "WRITE_COMPLETE"
-                    }
-
-                    self.pending_core_request = None
-                    return self.core_response
-
-            # Write miss
-            return self.prepare_hub_request(
-                self.WRITE, address
-            )
-
-    # --------------------------------------------------
-    # 5. PREPARE A REQUEST FOR THE HUB
-    # --------------------------------------------------
-
-    def prepare_hub_request(self, opcode, address, data=None):
-
-        # First beat: 2-bit opcode + 6-bit address
-        first_beat = (opcode << 6) | address
-
-        beats = [first_beat]
-
-        # PutM has an additional 32-bit data beat
-        if opcode == self.PUTM:
-
-            if data is None:
-                raise ValueError("PutM requires 32-bit data.")
-
-            beats.append(data)
-
-        self.pending_hub_request = {
-            "opcode": opcode,
-            "address": address,
-            "beats": beats
-        }
-
-        return self.pending_hub_request
-
-    # --------------------------------------------------
-    # 6. HUB GRANTS THE REQUEST
-    # --------------------------------------------------
-
-    def hub_grant_received(self):
-
-        if self.pending_hub_request is None:
-            raise RuntimeError("No Hub request is waiting for a grant.")
-
-        self.flag = 1
-
-    # --------------------------------------------------
-    # 7. COMPLETE THE HUB TRANSACTION
-    # --------------------------------------------------
-
-    def complete_hub_transaction(self):
-
-        self.flag = 0
-        self.pending_hub_request = None
-        self.hub_response = None
-
-    # --------------------------------------------------
-    # 8. RECEIVE A SNOOP FROM THE HUB
-    # --------------------------------------------------
-
-    def handle_snoop(self, address, snoop_type):
-
-        slot = self.find_cache_slot(address)
-
-        # Cache does not have this line
-        if slot is None:
-
-            return {
-                "response": "NO_COPY",
-                "data": None
-            }
-
-        block = self.cache_dict[slot]
-
-        # ---------------- READ SNOOP ----------------
-
-        if snoop_type == "READ":
-
-            # Only E/M holders supply data
-            if block.state in (self.E, self.M):
-
-                data = block.data
-
-                # Dirty data must be written back by Hub
-                dirty = block.state == self.M
-
-                # Both copies become Shared
-                block.state = self.S
-
-                return {
-                    "response": "HAVE_COPY",
-                    "data": data,
-                    "dirty": dirty
-                }
-
-            # S means RAM is the owner
-            return {
-                "response": "NO_COPY",
-                "data": None
-            }
-
-        # ---------------- WRITE SNOOP ----------------
-
-        if snoop_type == "WRITE":
-
-            data = None
-            dirty = False
-
-            # Modified cache must provide its latest data
-            if block.state == self.M:
-
-                data = block.data
-                dirty = True
-
-            # Invalidate the line
-            self.cache_dict[slot] = Cache_Block()
-
-            return {
-                "response": "INVALIDATE_DONE",
-                "data": data,
-                "dirty": dirty
-            }
-
-        raise ValueError("Unknown snoop type.")
-
-    # --------------------------------------------------
-    # 9. INSTALL A LINE RECEIVED FROM THE HUB
-    # --------------------------------------------------
-
-    def install_block(self, address, data, state):
-
-        if state not in (self.S, self.E, self.M):
-            raise ValueError("Invalid state for an installed block.")
-
-        slot = self.get_slot_for_miss()
-
-        self.cache_dict[slot] = Cache_Block()
-
-        block = self.cache_dict[slot]
-
-        block.address = address
-        block.data = data
-        block.state = state
-
-        self.fifo_counter += 1
-        block.order = self.fifo_counter
-
-        return slot
-
-    # --------------------------------------------------
-    # 10. HANDLE PUTM EVICTION
-    # --------------------------------------------------
-
-    def prepare_putm(self, slot):
-
-        block = self.cache_dict[slot]
-
-        if block.state != self.M:
-            raise RuntimeError("PutM is only required for an M block.")
-
-        return self.prepare_hub_request(
-            self.PUTM,
-            block.address,
-            block.data
-        )
-
-    # --------------------------------------------------
-    # 11. CLEAR AN EVICTED BLOCK
-    # --------------------------------------------------
-
-    def evict_block(self, slot):
-
-        self.cache_dict[slot] = Cache_Block()
